@@ -1,4 +1,4 @@
-pyrogram
+kurigram
 tgcrypto
 py-tgcalls<3
 edge-tts
