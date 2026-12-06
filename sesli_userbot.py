@@ -63,14 +63,48 @@ def stt(wav_path: str) -> str:
     return r.strip() if isinstance(r, str) else r.text.strip()
 
 
+_model = {"name": None}
+PREFERRED = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant",
+             "openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+SKIP = ("whisper", "tts", "guard", "compound", "orpheus", "prompt", "embed", "safeguard")
+
+
+def pick_model() -> str:
+    """LLM_MODEL verilmişse onu, yoksa hesapta gerçekten var olan uygun modeli seç."""
+    if _model["name"]:
+        return _model["name"]
+    env = os.environ.get("LLM_MODEL", "").strip()
+    if env:
+        _model["name"] = env
+    else:
+        ids = [m.id for m in groq.models.list().data]
+        print("Groq modelleri:", ids, flush=True)
+        chosen = next((m for m in PREFERRED if m in ids), None)
+        if not chosen:
+            chosen = next((m for m in ids if not any(x in m.lower() for x in SKIP)), None)
+        if not chosen:
+            raise RuntimeError("Groq hesabında kullanılabilir sohbet modeli bulunamadı")
+        _model["name"] = chosen
+    print("Seçilen LLM:", _model["name"], flush=True)
+    return _model["name"]
+
+
 def llm(chat_id: int, text: str) -> str:
     h = history.setdefault(chat_id, [])
     h.append({"role": "user", "content": text})
+    model = pick_model()
+    kw = {}
+    if "gpt-oss" in model:   # muhakeme modeli: kısa düşünsün, cevaba token kalsın
+        kw = {"reasoning_effort": "low", "max_tokens": 600}
+    else:
+        kw = {"max_tokens": 150}
     r = groq.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        messages=[{"role": "system", "content": SYSTEM}] + h[-12:],
-        max_tokens=150)
-    ans = r.choices[0].message.content.strip()
+        model=model,
+        messages=[{"role": "system", "content": SYSTEM}] + h[-12:], **kw)
+    ans = (r.choices[0].message.content or "").strip()
+    if not ans:
+        h.pop()
+        raise RuntimeError("Model boş cevap döndürdü")
     h.append({"role": "assistant", "content": ans})
     return ans
 
