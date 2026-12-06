@@ -1,0 +1,6 @@
+pyrogram
+tgcrypto
+py-tgcalls<3
+edge-tts
+groq
+numpy
