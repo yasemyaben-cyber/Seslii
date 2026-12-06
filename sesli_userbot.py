@@ -55,12 +55,19 @@ SYSTEM = ("Sen Telegram sesli sohbetinde konuşan samimi bir asistansın. "
           "emoji, madde işareti ve markdown kullanma.")
 
 
+BAD_STT = ("altyazı", "izlediğiniz için", "abone ol", "teşekkürler", "amara.org")
+
+
 def stt(wav_path: str) -> str:
     with open(wav_path, "rb") as f:
         r = groq.audio.transcriptions.create(
             file=(wav_path, f.read()), model="whisper-large-v3",
-            language="tr", response_format="text")
-    return r.strip() if isinstance(r, str) else r.text.strip()
+            language="tr", response_format="text", temperature=0,
+            prompt="Türkçe günlük sohbet. Asistan, merhaba, nasılsın.")
+    text = (r if isinstance(r, str) else r.text).strip()
+    if any(b in text.lower() for b in BAD_STT) and len(text) < 40:
+        return ""   # Whisper'ın sessizlikte uydurduğu kalıp cümleler
+    return text
 
 
 _model = {"name": None}
@@ -124,9 +131,23 @@ async def speak(chat_id: int, text: str):
 
 
 def save_wav(path: str, pcm: bytes):
+    """Ham PCM'i Whisper için 16 kHz mono, normalize edilmiş WAV'a çevir."""
+    x = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype=np.int16).astype(np.float32)
+    if CH > 1:
+        x = x[: len(x) // CH * CH].reshape(-1, CH).mean(axis=1)
+    if RATE != 16000 and len(x) > 1:
+        n = int(len(x) * 16000 / RATE)
+        if RATE % 16000 == 0:   # tam katsa ortalama alarak küçült (filtreli)
+            k = RATE // 16000
+            x = x[: len(x) // k * k].reshape(-1, k).mean(axis=1)
+        else:
+            x = np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x)
+    peak = float(np.max(np.abs(x))) if len(x) else 0.0
+    if peak > 100:
+        x = x * (24000.0 / peak)   # sesi dengele
     with wave.open(path, "wb") as w:
-        w.setnchannels(CH); w.setsampwidth(2); w.setframerate(RATE)
-        w.writeframes(pcm)
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+        w.writeframes(np.clip(x, -32768, 32767).astype(np.int16).tobytes())
 
 
 rx = {}   # chat_id -> {ssrc: {"buf": bytearray, "last": t, "spoken": sn}}
@@ -143,7 +164,9 @@ async def notify(text: str):
 
 def audio_params():
     ap = AudioQuality.HIGH
-    return ap, int(getattr(ap, "bitrate", 48000)), int(getattr(ap, "channels", 1))
+    rate = int(os.environ.get("REC_RATE") or getattr(ap, "bitrate", 48000))
+    ch = int(os.environ.get("REC_CH") or getattr(ap, "channels", 1))
+    return ap, rate, ch
 
 
 async def on_frames(_, update):
@@ -212,6 +235,8 @@ async def handle(chat_id: int, wav: str):
         if len(text) < 2:
             return
         print("Duyulan:", text)
+        if os.environ.get("DEBUG_HEARD", "1") == "1":
+            await notify(f"Duyduğum: {text}")
         if not called(chat_id, text):
             return
         ans = await asyncio.to_thread(llm, chat_id, text)
