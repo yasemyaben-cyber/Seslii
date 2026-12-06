@@ -18,6 +18,12 @@ from pyrogram.handlers import MessageHandler
 from pyrogram.errors import UserAlreadyParticipant
 from pytgcalls import PyTgCalls
 from pytgcalls.types import MediaStream, AudioQuality
+try:  # gelen sesi kare kare almak için (py-tgcalls sürümüne bağlı)
+    from pytgcalls import filters as fl
+    from pytgcalls.types import RecordStream, Device, Direction
+    FRAMES_OK, FRAMES_ERR = True, ""
+except Exception as _e:
+    FRAMES_OK, FRAMES_ERR = False, f"{type(_e).__name__}: {_e}"
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
@@ -30,7 +36,7 @@ WAKE_WORDS = [w.strip() for w in os.environ.get("WAKE_WORDS", "asistan").split("
 ACTIVE_SEC = 20   # seslenildikten sonra bu kadar saniye çağırmadan da sohbet sürer
 active_until = {}  # chat_id -> zaman
 
-RATE, CH = 48000, 2          # kayıt formatı (sürüme göre değişebilir, test et)
+RATE, CH = 48000, 1          # kayıt formatı; /katil sırasında kütüphaneden okunur
 SILENCE_RMS = 500            # sessizlik eşiği; ortama göre ayarla
 SILENCE_SEC = 1.0            # bu kadar sessizlik = konuşma bitti
 MIN_SPEECH_SEC = 0.6         # çok kısa sesleri yok say
@@ -89,39 +95,64 @@ def save_wav(path: str, pcm: bytes):
         w.writeframes(pcm)
 
 
-async def listen_loop(chat_id: int):
-    rec_path = f"rec_{chat_id}.raw"
-    open(rec_path, "wb").close()
-    # Gelen sesi dosyaya kaydet (py-tgcalls 2.x record)
-    await calls.record(chat_id, MediaStream(
-        rec_path, audio_parameters=AudioQuality.HIGH,
-        video_flags=MediaStream.Flags.IGNORE))
+rx = {}   # chat_id -> {ssrc: {"buf": bytearray, "last": t, "spoken": sn}}
+stats = {"frames": 0, "last_print": 0.0}
 
-    offset, buf, silent, spoken = 0, bytearray(), 0.0, 0.0
-    chunk = 0.1
-    while True:
-        await asyncio.sleep(chunk)
-        with open(rec_path, "rb") as f:
-            f.seek(offset)
-            data = f.read()
-        offset += len(data)
-        if not data or bot_speaking.get(chat_id):
-            buf.clear(); silent = spoken = 0.0
+
+async def notify(text: str):
+    print(text, flush=True)
+    try:
+        await app.send_message(OWNER_ID, text)
+    except Exception:
+        pass
+
+
+def audio_params():
+    ap = AudioQuality.HIGH
+    return ap, int(getattr(ap, "bitrate", 48000)), int(getattr(ap, "channels", 1))
+
+
+async def on_frames(_, update):
+    """Gruptaki katılımcılardan gelen ses kareleri (her katılımcı ayrı ssrc)."""
+    chat_id = update.chat_id
+    if bot_speaking.get(chat_id):
+        return
+    now = asyncio.get_event_loop().time()
+    users = rx.setdefault(chat_id, {})
+    for f in update.frames:
+        data = getattr(f, "frame", None) or getattr(f, "data", None)
+        if not data:
             continue
-
+        stats["frames"] += 1
+        ssrc = getattr(f, "ssrc", 0)
+        st = users.setdefault(ssrc, {"buf": bytearray(), "last": now, "spoken": 0.0})
         samples = np.frombuffer(data[: len(data) // 2 * 2], dtype=np.int16)
-        rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2))) if len(samples) else 0
-
+        if not len(samples):
+            continue
+        rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2)))
+        dur = len(samples) / (RATE * CH)
         if rms > SILENCE_RMS:
-            buf.extend(data); spoken += chunk; silent = 0.0
-        elif buf:
-            buf.extend(data); silent += chunk
-            if silent >= SILENCE_SEC:
-                if spoken >= MIN_SPEECH_SEC:
-                    wav = f"utt_{chat_id}.wav"
-                    save_wav(wav, bytes(buf))
+            st["buf"].extend(data); st["spoken"] += dur; st["last"] = now
+        elif st["buf"]:
+            st["buf"].extend(data)
+    if now - stats["last_print"] > 10:
+        stats["last_print"] = now
+        print(f"[dinleme] toplam kare: {stats['frames']}, konuşan sayısı: {len(users)}", flush=True)
+
+
+async def sweeper(chat_id: int):
+    """Sessizlik bekleyip biten konuşmaları işler."""
+    while True:
+        await asyncio.sleep(0.2)
+        now = asyncio.get_event_loop().time()
+        for ssrc, st in list(rx.get(chat_id, {}).items()):
+            if st["buf"] and now - st["last"] >= SILENCE_SEC:
+                pcm, spoken = bytes(st["buf"]), st["spoken"]
+                st["buf"].clear(); st["spoken"] = 0.0
+                if spoken >= MIN_SPEECH_SEC and not bot_speaking.get(chat_id):
+                    wav = f"utt_{chat_id}_{ssrc}.wav"
+                    save_wav(wav, pcm)
                     asyncio.create_task(handle(chat_id, wav))
-                buf.clear(); silent = spoken = 0.0
 
 
 def norm(t: str) -> str:
@@ -154,7 +185,7 @@ async def handle(chat_id: int, wav: str):
         await speak(chat_id, ans)
         active_until[chat_id] = asyncio.get_event_loop().time() + ACTIVE_SEC
     except Exception as e:
-        print("Hata:", e)
+        await notify(f"Hata (işleme): {type(e).__name__}: {e}")
 
 
 async def resolve_chat(arg: str):
@@ -206,8 +237,16 @@ async def komut(_, m):
             await asyncio.wait_for(calls.play(cid), 90)
         except Exception as e:
             return await m.reply(f"Sesli sohbete katılamadım (açık mı?): {e}")
-        tasks[cid] = asyncio.create_task(listen_loop(cid))
-        await m.reply("Katıldım, dinliyorum.")
+        if not FRAMES_OK:
+            return await m.reply("Bu py-tgcalls sürümü gelen sesi almayı desteklemiyor: " + FRAMES_ERR)
+        global RATE, CH
+        ap, RATE, CH = audio_params()
+        try:
+            await calls.record(cid, RecordStream(True, ap))
+        except Exception as e:
+            return await m.reply(f"Dinlemeyi başlatamadım: {type(e).__name__}: {e}")
+        tasks[cid] = asyncio.create_task(sweeper(cid))
+        await m.reply(f"Katıldım, dinliyorum. ({RATE} Hz, {CH} kanal)")
     else:
         t = tasks.pop(cid, None)
         if t:
@@ -226,6 +265,10 @@ async def main():
     app.add_handler(MessageHandler(komut, owner_only()))
     await app.start()
     calls = PyTgCalls(app)
+    if FRAMES_OK:
+        calls.on_update(fl.stream_frame(Direction.INCOMING, Device.MICROPHONE))(on_frames)
+    else:
+        print("UYARI: kare tabanlı dinleme yok:", FRAMES_ERR, flush=True)
     await calls.start()
     print("Hazır.", flush=True)
     await asyncio.Event().wait()
