@@ -24,6 +24,11 @@ GROQ_KEY = os.environ["GROQ_API_KEY"]
 
 OWNER_ID = int(os.environ.get("OWNER_ID", "8109663867"))  # komut verebilen tek kullanıcı
 
+# Botun adı: bu kelimelerden biri geçerse cevap verir (virgülle ayır). Boş bırakırsan her şeye cevap verir.
+WAKE_WORDS = [w.strip() for w in os.environ.get("WAKE_WORDS", "asistan").split(",") if w.strip()]
+ACTIVE_SEC = 20   # seslenildikten sonra bu kadar saniye çağırmadan da sohbet sürer
+active_until = {}  # chat_id -> zaman
+
 RATE, CH = 48000, 2          # kayıt formatı (sürüme göre değişebilir, test et)
 SILENCE_RMS = 500            # sessizlik eşiği; ortama göre ayarla
 SILENCE_SEC = 1.0            # bu kadar sessizlik = konuşma bitti
@@ -118,15 +123,35 @@ async def listen_loop(chat_id: int):
                 buf.clear(); silent = spoken = 0.0
 
 
+def norm(t: str) -> str:
+    t = t.replace("İ", "i").replace("I", "ı").lower()
+    for a, b in zip("ığşçöü", "igscou"):
+        t = t.replace(a, b)
+    return t
+
+
+def called(chat_id: int, text: str) -> bool:
+    if not WAKE_WORDS:
+        return True
+    now = asyncio.get_event_loop().time()
+    if any(norm(w) in norm(text) for w in WAKE_WORDS):
+        active_until[chat_id] = now + ACTIVE_SEC
+        return True
+    return now < active_until.get(chat_id, 0)
+
+
 async def handle(chat_id: int, wav: str):
     try:
         text = await asyncio.to_thread(stt, wav)
         if len(text) < 2:
             return
         print("Duyulan:", text)
+        if not called(chat_id, text):
+            return
         ans = await asyncio.to_thread(llm, chat_id, text)
         print("Cevap:", ans)
         await speak(chat_id, ans)
+        active_until[chat_id] = asyncio.get_event_loop().time() + ACTIVE_SEC
     except Exception as e:
         print("Hata:", e)
 
@@ -134,11 +159,25 @@ async def handle(chat_id: int, wav: str):
 async def resolve_chat(arg: str):
     """Grup linkini/kullanıcı adını çöz; üye değilse gruba katıl."""
     arg = arg.strip()
+    res = None
     try:
-        chat = await app.join_chat(arg)
+        res = await app.join_chat(arg)
     except UserAlreadyParticipant:
-        chat = await app.get_chat(arg)
-    return chat
+        pass
+    # Sürüme göre join_chat Chat ya da ChatJoinResultSuccess döndürebilir
+    for obj in (res, getattr(res, "chat", None)):
+        if obj is not None and getattr(obj, "id", None):
+            return obj
+    # Genel link ise kullanıcı adını çıkar, değilse davet linkiyle sor
+    target = arg
+    low = arg.lower()
+    for pre in ("https://t.me/", "http://t.me/", "t.me/", "@"):
+        if low.startswith(pre):
+            target = arg[len(pre):]
+            break
+    if "+" in arg or "joinchat" in low:
+        target = arg
+    return await app.get_chat(target.split("?")[0].strip("/"))
 
 
 def owner_only():
