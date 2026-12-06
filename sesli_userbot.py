@@ -14,6 +14,7 @@ import numpy as np
 import edge_tts
 from groq import Groq
 from pyrogram import Client, filters
+from pyrogram.handlers import MessageHandler
 from pyrogram.errors import UserAlreadyParticipant
 from pytgcalls import PyTgCalls
 from pytgcalls.types import MediaStream, AudioQuality
@@ -35,9 +36,9 @@ SILENCE_SEC = 1.0            # bu kadar sessizlik = konuşma bitti
 MIN_SPEECH_SEC = 0.6         # çok kısa sesleri yok say
 VOICE = "tr-TR-EmelNeural"   # erkek için: tr-TR-AhmetNeural
 
-app = Client("userbot", api_id=API_ID, api_hash=API_HASH,
-             session_string=os.environ["SESSION_STRING"], in_memory=True)
-calls = PyTgCalls(app)
+# Client ve PyTgCalls, çalışan event loop içinde (main) oluşturulur; yoksa "different loop" hatası verir
+app = None
+calls = None
 groq = Groq(api_key=GROQ_KEY)
 history = {}       # chat_id -> mesaj geçmişi
 tasks = {}         # chat_id -> çalışan döngü
@@ -184,7 +185,6 @@ def owner_only():
     return filters.user(OWNER_ID) & filters.command(["katil", "ayril"], prefixes="/")
 
 
-@app.on_message(owner_only())
 async def komut(_, m):
     cmd = m.command[0].lower()
     try:
@@ -202,9 +202,8 @@ async def komut(_, m):
         if cid in tasks:
             return await m.reply("Zaten orada ben.")
         try:
-            await calls.play(cid, MediaStream(
-                "silence.mp3", audio_parameters=AudioQuality.HIGH,
-                video_flags=MediaStream.Flags.IGNORE))
+            # Medya vermeden sadece sesli sohbete katıl
+            await asyncio.wait_for(calls.play(cid), 90)
         except Exception as e:
             return await m.reply(f"Sesli sohbete katılamadım (açık mı?): {e}")
         tasks[cid] = asyncio.create_task(listen_loop(cid))
@@ -221,9 +220,14 @@ async def komut(_, m):
 
 
 async def main():
+    global app, calls
+    app = Client("userbot", api_id=API_ID, api_hash=API_HASH,
+                 session_string=os.environ["SESSION_STRING"], in_memory=True)
+    app.add_handler(MessageHandler(komut, owner_only()))
     await app.start()
+    calls = PyTgCalls(app)
     await calls.start()
-    print("Hazır.")
+    print("Hazır.", flush=True)
     await asyncio.Event().wait()
 
 if __name__ == "__main__":
